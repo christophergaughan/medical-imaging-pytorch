@@ -6,15 +6,16 @@ End-to-end deep learning pipelines for medical image analysis, from DICOM and NI
 
 This repository demonstrates practical medical imaging workflows covering different modalities, tasks, and clinical applications. Built with PyTorch and PyTorch Lightning on Google Colab.
 
-Every result below is copied from the output saved in the notebook itself. "±" is the standard deviation across validation patients; bracketed ranges are Wilson 95% confidence intervals.
+Every result below is copied from the output saved in the notebook itself. "±" is the standard deviation across validation patients. Bracketed ranges are Wilson 95% confidence intervals, except in the lung tumor v2 notebook, where they are 95% percentile-bootstrap intervals over test patients.
 
-| Notebook | Task | Modality | Key Techniques | Validation Result |
-|----------|------|----------|----------------|-------------------|
+| Notebook | Task | Modality | Key Techniques | Result |
+|----------|------|----------|----------------|--------|
 | `03-Preprocessing` | Data preparation | CT and MRI (NIfTI) | Loading, orientation, CT Hounsfield units vs. MRI normalization | — |
-| `04-Pneumonia-Classification` | Binary classification | Chest X-ray (DICOM) | ResNet18 transfer learning, class-weighted loss, CAM | Recall 0.51, precision 0.64 at threshold 0.5 |
-| `06-Atrium-Segmentation` | 2D segmentation | Cardiac MRI (NIfTI) | U-Net, Dice loss | Dice 0.87 on slices containing atrium (3 patients) |
-| `07-Lung-Tumor-Segmentation` | 2D segmentation | Chest CT (NIfTI) | Weighted sampling, BCE loss | Soft Dice 0.28 (see Known Limitations) |
-| `08-3D-Liver-Tumor-Segmentation` | **3D segmentation** | Abdominal CT (NIfTI) | **3D U-Net, TorchIO, multi-class** | **Liver Dice 0.94 ± 0.03; tumor Dice median 0.69** |
+| `04-Pneumonia-Classification` | Binary classification | Chest X-ray (DICOM) | ResNet18 transfer learning, class-weighted loss, CAM | Validation: recall 0.51, precision 0.64 at threshold 0.5 |
+| `06-Atrium-Segmentation` | 2D segmentation | Cardiac MRI (NIfTI) | U-Net, Dice loss | Validation: Dice 0.87 on slices containing atrium (3 patients) |
+| `07-Lung-Tumor-Segmentation` | 2D segmentation | Chest CT (NIfTI) | Weighted sampling, BCE loss | Validation: soft Dice 0.28 (first attempt, superseded by 09) |
+| `09-Lung-Tumor-Segmentation-v2` | 2D segmentation | Chest CT (NIfTI) | Held-out test patients, 2×2 experiment (CT window × loss), bootstrap CIs | **Test: Dice per patient 0.35 [0.11–0.57]; 2 of 6 tumors missed** |
+| `08-3D-Liver-Tumor-Segmentation` | **3D segmentation** | Abdominal CT (NIfTI) | **3D U-Net, TorchIO, multi-class** | **Validation: liver Dice 0.94 ± 0.03; tumor Dice median 0.69** |
 
 ---
 
@@ -85,23 +86,47 @@ Pixel-wise segmentation of the left atrium from cardiac MRI.
 
 ## Lung Tumor Segmentation
 
-Segmentation of lung tumors from CT scans, addressing severe class imbalance.
+Segmentation of lung tumors from chest CT. This is the hardest task in the repository: tumor appears in about 1 slice in 10 and in far fewer than 1% of voxels, and the smallest tumors cover only a few hundred voxels in a whole scan.
 
-**Dataset:** [Medical Segmentation Decathlon - Task06_Lung](http://medicaldecathlon.com/), split by patient (the last 6 patients held out for validation; 1,283 validation slices)
+**Dataset:** [Medical Segmentation Decathlon - Task06_Lung](http://medicaldecathlon.com/), 63 patients, split by patient
 
 **Clinical relevance:**
 - Lung cancer is the leading cause of cancer death worldwide
 - Automated segmentation assists radiologists in treatment planning
 
-**Highlights:**
-- CT normalization (Hounsfield units)
-- **WeightedRandomSampler** to handle extreme class imbalance (tumor appears in 10.5% of training slices and in far fewer than 1% of voxels)
-- BCE loss (more stable than Dice for tiny objects)
-- 3D volume prediction and visualization
+### Notebook 07: first attempt
+
+- CT normalization (Hounsfield units), **WeightedRandomSampler** to oversample the slices with tumor (10.5% of training slices), BCE loss, 3D volume prediction and visualization.
+- The last 6 patients were held out for validation (1,283 slices); there was no test set.
+- Result: soft Dice of 0.28, pooled over all validation slices (probabilities, not thresholded masks), from the epoch-2 checkpoint.
+- That checkpoint was chosen by a validation Dice averaged over batches (best 0.031), which empty slices distort in the same way as in the atrium notebook, so the choice itself was unreliable. Notebook 09 repeats the experiment properly.
+
+### Notebook 09: controlled re-run (v2)
+
+**What changed:**
+- **An honest metric.** Dice on thresholded masks (probability > 0.5), pooled over the whole validation set, chooses each run's checkpoint. Results are reported as 3D Dice per patient.
+- **A held-out test set.** 51 training, 6 validation (the same 6 as notebook 07) and 6 test patients (12,971 / 1,283 / 1,513 slices). The test patients were never used for any choice, and the run to report was fixed in advance as the one with the best validation score.
+- **A 2×2 experiment.** The same U-Net (from notebook 07) and seed, trained for 30 epochs on an A100, with two settings varied: CT intensity scaling (full range, −1000 to 3071 HU, vs. a lung window, −1000 to 400 HU) and loss (BCE vs. Dice + BCE).
 
 **Results:**
-- Soft Dice of **0.28**, pooled over all validation slices (probabilities, not thresholded masks), from the epoch-2 checkpoint.
-- This model is not yet good. The checkpoint was chosen by a validation Dice averaged over batches (best 0.031), which empty slices distort in the same way as in the atrium notebook, so the checkpoint choice itself is unreliable. See Known Limitations for the fix.
+
+| Run | Scaling | Loss | Best epoch (from 0) | Val Dice (pooled) | Val Dice (per patient) | Test Dice per patient [95% CI] | Test Dice (pooled) | Test tumors missed (Dice < 0.1) |
+|---|---|---|---|---|---|---|---|---|
+| A | Full range | BCE | 11 | 0.370 | 0.127 | 0.308 [0.076–0.571] | 0.587 | 3 of 6 |
+| B | Lung window | BCE | 4 | 0.417 | 0.234 | 0.300 [0.093–0.521] | 0.649 | 2 of 6 |
+| C | Full range | Dice + BCE | 24 | 0.436 | 0.264 | 0.223 [0.039–0.409] | 0.533 | 3 of 6 |
+| **D** | **Lung window** | **Dice + BCE** | 27 | **0.487** | 0.328 | **0.352 [0.113–0.565]** | 0.640 | **2 of 6** |
+
+Selected on validation: **run D**, with test Dice per patient **0.352 (95% CI 0.113–0.565)** and 2 of 6 test tumors missed.
+
+**What the results show:**
+- **Small tumors are missed by every configuration.** The same two small test tumors, lung_006 (1,743 voxels) and lung_071 (688 voxels), and the same two small validation tumors, lung_095 (1,418) and lung_096 (240), scored below 0.1 in all four runs. The CT slices are 512 × 512 pixels and were resized to 256 × 256 for training, so a small tumor keeps only about a quarter of its pixels.
+- **One patient dominates the pooled score.** lung_053 holds 95% of all test tumor voxels (84,601 of 89,073), so a pooled test Dice mostly measures that one large tumor. Dice per patient is the honest headline.
+- **Validation favors both changes, but the test set cannot confirm them.** Averaged over the other setting, the lung window raised pooled validation Dice by 0.049 and Dice + BCE by 0.068. On the 6 test patients, every paired difference against run A has a 95% bootstrap CI that includes zero: D − A +0.044 [−0.058, +0.140], B − A −0.009 [−0.154, +0.086], C − A −0.086 [−0.208, +0.021].
+- **The validation scores are optimistic.** They come from one seed and 6 patients, have no confidence interval, and each run keeps its single best epoch out of 30 from validation curves that swing widely from epoch to epoch. They rank the runs; they do not measure them.
+- **Notebooks 07 and 09 are not directly comparable:** notebook 07 trained on 57 patients, picked epoch 2 by the faulty score, and reported a soft Dice. Run A is the corrected baseline for that recipe.
+
+**Next steps:** five-fold cross-validation split by patient (`GroupKFold`, groups = patient ID), so all 63 patients get a test score and the intervals narrow; training at native resolution or on tumor-centered patches, to give small tumors more pixels; and a steadier choice of epoch (mean of the last few epochs, or averaged weights), repeated with more seeds.
 
 ---
 
@@ -157,6 +182,7 @@ nibabel           # NIfTI format
 pydicom           # DICOM format
 albumentations    # 2D augmentation
 numpy
+pandas
 matplotlib
 ```
 
@@ -179,13 +205,15 @@ pip install torch torchvision pytorch-lightning torchio nibabel pydicom albument
 | Class imbalance handling | WeightedRandomSampler, class-weighted loss, Dice loss |
 | Patch-based training | Liver (memory optimization) |
 | Model interpretability | CAM (Pneumonia) |
-| Metric pitfalls | Accuracy under class imbalance (Pneumonia), Dice on empty slices (Atrium, Lung) |
+| Metric pitfalls | Accuracy under class imbalance (Pneumonia), Dice on empty slices (Atrium, Lung), a pooled Dice dominated by one patient (Lung v2) |
+| Held-out test set, bootstrap CIs, paired comparisons | Lung v2 |
+| Controlled 2×2 experiment | Lung v2 (CT window × loss) |
 
 ## Known Limitations
 
-- **One train/validation split per task**, with no separate test set and no cross-validation; results may shift with a different split.
-- **Small validation sets:** 3 patients for the atrium and 6 for the lung tumor.
-- **Lung tumor model under-performs.** Next steps: select checkpoints on Dice pooled over tumor-containing slices, threshold the predictions, and report Dice per patient.
+- **One split per task and no cross-validation;** results may shift with a different split. Only the lung v2 notebook has a separate held-out test set.
+- **Small evaluation sets:** 3 validation patients for the atrium; 6 validation and 6 test patients for the lung tumor.
+- **Lung tumor segmentation misses small tumors:** all four runs in notebook 09 missed the same two small test tumors (688 and 1,743 voxels), and the selected model's test Dice per patient is 0.35 (95% CI 0.11–0.57). Six test patients are too few to confirm the improvements seen on validation.
 - **Pneumonia classifier misses about half of pneumonia cases** at the default threshold (recall 0.514).
 - **Liver tumor segmentation fails on small tumors:** 7 of 22 patients with tumor score Dice below 0.1.
 - Research and teaching code on public datasets; not validated for clinical use.
@@ -194,10 +222,11 @@ pip install torch torchvision pytorch-lightning torchio nibabel pydicom albument
 
 1. **Data matters more than models:** preprocessing, augmentation, and class balancing are critical
 2. **Domain knowledge > generic ML:** understanding Hounsfield units, anatomical priors, and clinical metrics
-3. **Loss function selection is task-dependent:** BCE for tiny objects, Dice for imbalanced segmentation, combined for multi-class
+3. **Loss function selection is task-dependent, so test it:** for lung tumors, Dice + BCE beat plain BCE on validation in notebook 09 (not yet confirmed on the 6 test patients); the multi-class liver model uses Cross-Entropy + Dice
 4. **3D is expensive:** patch-based training, mixed precision, and memory optimization are essential
 5. **TorchIO APIs change:** custom Dataset classes are more portable than Queue-based pipelines
 6. **Check the metric before trusting it:** in two of these notebooks the headline validation metric misreported performance (accuracy under class imbalance; Dice scored on empty slices), and an average can hide the cases a model misses entirely
+7. **Report per patient, and hold out a test set:** one lung test patient holds 95% of the tumor voxels, so a pooled Dice mostly scores that one tumor while the small ones go missing; and the best of several runs on validation is an optimistic estimate until it is scored on patients it never saw
 
 ## Acknowledgments
 
